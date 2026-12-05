@@ -11,13 +11,11 @@ const EXPLOIT_REFERENCE_PATTERN = /exploit|proof[ -]?of[ -]?concept|\bpoc\b|weap
 
 export type SearchState = SearchFilters;
 
-type SearchParamValue = string | string[] | undefined;
-
-export function normalizeSearchValue(value: SearchParamValue): string {
+export function normalizeSearchValue(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-export function parsePositiveInt(value: SearchParamValue, fallback = DEFAULT_PAGE): number {
+export function parsePositiveInt(value: unknown, fallback = DEFAULT_PAGE): number {
   const parsed = Number.parseInt(normalizeSearchValue(value), 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
@@ -36,15 +34,15 @@ export function normalizeSearchState(input: Partial<SearchState>): SearchState {
   };
 }
 
-export function parseSearchState(searchParams: Record<string, SearchParamValue>): SearchState {
+export function parseSearchState(searchParams: Record<string, unknown>): SearchState {
   return normalizeSearchState({
     query: normalizeSearchValue(searchParams.query),
     vendor: normalizeSearchValue(searchParams.vendor),
     product: normalizeSearchValue(searchParams.product),
     cwe: normalizeSearchValue(searchParams.cwe),
     since: normalizeSearchValue(searchParams.since),
-    minSeverity: normalizeSearchValue(searchParams.minSeverity) as SearchSeverityFilter,
-    sort: normalizeSearchValue(searchParams.sort) as SearchState["sort"],
+    minSeverity: normalizeSeverityFilter(normalizeSearchValue(searchParams.minSeverity)),
+    sort: normalizeSortOption(normalizeSearchValue(searchParams.sort)),
     page: parsePositiveInt(searchParams.page, DEFAULT_PAGE),
     perPage: PER_PAGE,
   });
@@ -280,12 +278,12 @@ function modifiedForSort(cve: CVESummary): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function normalizeSeverityFilter(value: SearchState["minSeverity"] | undefined): SearchState["minSeverity"] {
+function normalizeSeverityFilter(value: unknown): SearchState["minSeverity"] {
   const allowed: SearchSeverityFilter[] = ["ANY", "LOW", "MEDIUM", "HIGH", "CRITICAL"];
-  return value && allowed.includes(value) ? value : DEFAULT_MIN_SEVERITY;
+  return allowed.find((severity) => severity === value) ?? DEFAULT_MIN_SEVERITY;
 }
 
-function normalizeSortOption(value: SearchState["sort"] | undefined): SearchState["sort"] {
+function normalizeSortOption(value: unknown): SearchState["sort"] {
   const allowed: SearchState["sort"][] = ["published_desc", "published_asc", "cvss_desc", "cvss_asc", "risk_desc"];
-  return value && allowed.includes(value) ? value : DEFAULT_SORT;
+  return allowed.find((sort) => sort === value) ?? DEFAULT_SORT;
 }

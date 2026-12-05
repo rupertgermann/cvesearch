@@ -16,14 +16,17 @@ import {
 import { appendAIRun } from "./ai-runs-store";
 import { callAnthropicText } from "./anthropic-client";
 import { callOpenAIText } from "./openai-client";
-import { SearchState, normalizeSearchState } from "./search";
-import { extractCVEId, extractDescription, getSeverityFromScore } from "./utils";
+import { SearchState, normalizeSearchState, parseSearchState } from "./search";
+import { extractCVEId, extractCVSSScore, extractDescription, getSeverityFromScore } from "./utils";
 import { getRemediationAgentPromptTemplate, getSearchAssistantPromptTemplate } from "./ai-prompts";
 
 const DEFAULT_OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-6.1-terra";
 const DEFAULT_ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001";
 const SEARCH_DEFAULT_SORT: SearchSortOption = "published_desc";
 const SEARCH_DEFAULT_MIN_SEVERITY: SearchSeverityFilter = "ANY";
+const SEARCH_SINCE_PATTERN = /\bsince\s+(\d{4}-\d{2}-\d{2}|(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),?\s+\d{4})\b/i;
+const SEARCH_SORT_PATTERN = /\b(newest|oldest)\s+first\b/i;
+const SEARCH_KEYWORD_PATTERN = /\buse\s+(?:the\s+)?keyword\s+(?:"([^"]+)"|([a-z0-9._-]+))\s+as the search query\b/i;
 const AI_FEATURES: AIFeature[] = ["search_assistant", "remediation_agent"];
 const AI_FEATURE_ENV_SEGMENTS: Record<AIFeature, string> = {
   search_assistant: "SEARCH_ASSISTANT",
@@ -100,11 +103,13 @@ interface SearchFilterCatalog {
 
 interface ExtractedPromptSignals {
   query: string;
+  explicitQuery?: string;
   vendor: string;
   product: string;
   cwe: string;
   minSeverity: SearchSeverityFilter;
   sort: SearchSortOption;
+  explicitSort?: SearchSortOption;
   assumptions: string[];
 }
 
@@ -168,8 +173,56 @@ export function getServerAIConfigurationSummary(): ServerAIConfigurationSummary 
   };
 }
 
-export function prepareRemediationPromptInput(input: RemediationPlanInput): RemediationPlanInput {
-  return shouldRedactPromptInput(resolveAIRuntime("remediation_agent")) ? redactRemediationPlanInput(input) : input;
+export function prepareRemediationPromptInput(input: RemediationPlanInput) {
+  const { detail, epss, triage } = shouldRedactPromptInput(resolveAIRuntime("remediation_agent"))
+    ? redactRemediationPlanInput(input)
+    : input;
+  const cna = detail.containers?.cna;
+  const score = extractCVSSScore(detail)?.score;
+  const advisoryUrls = Array.isArray(detail.referenceMeta) ? detail.referenceMeta
+    .filter((reference) => reference?.type === "patch" || reference?.type === "advisory")
+    .map(({ url }) => url) : [];
+  const referenceUrls = [...new Set([
+    ...advisoryUrls,
+    ...(Array.isArray(detail.references) ? detail.references : []),
+    ...(Array.isArray(cna?.references) ? cna.references.map((reference) => reference?.url) : []),
+  ])].filter((url) => typeof url === "string" && /^https?:\/\//i.test(url) && url.length <= 384).slice(0, 6);
+
+  return {
+    detail: {
+      id: truncateValue(extractCVEId(detail), 80),
+      description: truncateValue(extractDescription(detail), 1800),
+      cvss: score,
+      severity: getSeverityFromScore(score),
+      cwe: truncateValue(detail.cwe, 80),
+      knownExploited: Boolean(detail.kev),
+      affected: Array.isArray(cna?.affected) && cna.affected.length > 0
+        ? cna.affected.slice(0, 6).filter(Boolean).map(({ vendor, product, defaultStatus, versions }) => ({
+            vendor: truncateValue(vendor, 80),
+            product: truncateValue(product, 80),
+            defaultStatus: truncateValue(defaultStatus, 40),
+            versions: Array.isArray(versions) ? versions.slice(0, 3).filter(Boolean).map((range) => ({
+              version: truncateValue(range.version, 80),
+              status: truncateValue(range.status, 40),
+              lessThan: truncateValue(range.lessThan, 80),
+              lessThanOrEqual: truncateValue(range.lessThanOrEqual, 80),
+            })) : [],
+          }))
+        : (detail.affectedProducts ?? []).slice(0, 6).map(({ vendor, product, version }) => ({
+            vendor: truncateValue(vendor, 80),
+            product: truncateValue(product, 80),
+            version: truncateValue(version, 80),
+          })),
+      references: referenceUrls,
+    },
+    epss: epss ? { epss: epss.epss, percentile: epss.percentile } : null,
+    triage: triage ? {
+      status: truncateValue(triage.status, 32),
+      owner: truncateValue(triage.owner, 120),
+      notes: truncateValue(triage.notes, 800),
+      tags: Array.isArray(triage.tags) ? triage.tags.slice(0, 8).map((tag) => truncateValue(tag, 60)) : [],
+    } : null,
+  };
 }
 
 export async function generateRemediationPlan(input: RemediationPlanInput, options: AIExecutionOptions = {}): Promise<AIRemediationPlan> {
@@ -213,7 +266,7 @@ export async function generateSearchInterpretation(prompt: string, options: AIEx
       runtime
     );
 
-    const parsed = sanitizeSearchInterpretation(parseModelJSON(response, "search_assistant"), heuristic);
+    const parsed = sanitizeSearchInterpretation(parseModelJSON(response, "search_assistant"), prompt, heuristic, plan.outputs);
     const result = {
       ...parsed,
       toolCalls: [...plan.toolCalls, promptTemplateTrace],
@@ -470,31 +523,35 @@ function inspectAvailableFilters(): SearchFilterCatalog {
 
 function extractPromptSignals(context: SearchToolContext): ExtractedPromptSignals {
   const cveMatch = context.prompt.match(/CVE-\d{4}-\d+/i);
+  const [, quotedKeyword, keyword] = context.prompt.match(SEARCH_KEYWORD_PATTERN) ?? [];
+  const explicitQuery = quotedKeyword?.trim() || keyword;
   const cweMatch = context.prompt.match(/CWE-\d+/i);
   const cweFamily = resolveCweFamilyAlias(context.lower);
   const vendorProduct = resolveVendorProductAlias(context.lower);
   const explicitVendor = extractLabeledSearchTarget(context.prompt, "vendor");
   const explicitProduct = extractLabeledSearchTarget(context.prompt, "product");
+  const requestedOrder = context.lower.match(SEARCH_SORT_PATTERN)?.[1];
+  const explicitSort = requestedOrder === "newest" ? "published_desc" : requestedOrder === "oldest" ? "published_asc" : undefined;
   const prefersRiskSort = /exploit|exploited|kev|ransomware|epss|patch first|fix first|remediate|remediation|urgent|internet-facing/i.test(context.lower);
-  const minSeverity = context.lower.includes("critical")
+  const minSeverity = /\bcritical\b/.test(context.lower)
     ? "CRITICAL"
-    : context.lower.includes("high")
+    : /\bhigh\b/.test(context.lower)
       ? "HIGH"
-      : context.lower.includes("medium")
+      : /\bmedium\b/.test(context.lower)
         ? "MEDIUM"
-        : context.lower.includes("low")
+        : /\blow\b/.test(context.lower)
           ? "LOW"
           : "ANY";
 
   const vendor = (explicitProduct || vendorProduct.product) ? (explicitVendor || vendorProduct.vendor) : "";
   const product = explicitProduct || vendorProduct.product;
-  const query = cveMatch
+  const query = explicitQuery || (cveMatch
     ? cveMatch[0].toUpperCase()
     : buildSearchQuery(context.prompt, {
         vendor,
         product,
         cwe: cweMatch?.[0].toUpperCase() ?? cweFamily,
-      });
+      }));
 
   const assumptions: string[] = [];
   if (minSeverity === "ANY") {
@@ -518,19 +575,27 @@ function extractPromptSignals(context: SearchToolContext): ExtractedPromptSignal
 
   return {
     query,
+    explicitQuery,
     vendor,
     product,
     cwe: cweMatch?.[0].toUpperCase() ?? cweFamily,
     minSeverity,
-    sort: prefersRiskSort ? "risk_desc" : minSeverity === "ANY" ? SEARCH_DEFAULT_SORT : "cvss_desc",
+    sort: explicitSort ?? (prefersRiskSort ? "risk_desc" : minSeverity === "ANY" ? SEARCH_DEFAULT_SORT : "cvss_desc"),
+    explicitSort,
     assumptions,
   };
 }
 
 function resolveRelativeTime(context: SearchToolContext): RelativeTimeSignal {
-  const explicitSince = context.lower.match(/since\s+(\d{4}-\d{2}-\d{2})/i);
+  const [, explicitSince, calendarDay] = context.prompt.match(SEARCH_SINCE_PATTERN) ?? [];
   if (explicitSince) {
-    return { since: explicitSince[1], label: `since ${explicitSince[1]}` };
+    const date = new Date(calendarDay ? `${explicitSince} UTC` : explicitSince);
+    if (Number.isFinite(date.getTime())) {
+      const since = date.toISOString().slice(0, 10);
+      if (calendarDay ? date.getUTCDate() === Number(calendarDay) : since === explicitSince) {
+        return { since, label: `since ${since}` };
+      }
+    }
   }
 
   const relativeWindow = context.lower.match(/(?:last|past)\s+(\d+)\s+(day|days|week|weeks|month|months)/i);
@@ -617,22 +682,22 @@ function buildSearchInterpretationFromPlan(prompt: string, plan: SearchPlanningR
     since: normalized.since,
     minSeverity: normalized.minSeverity,
     sort: normalized.sort,
-    explanation: buildSearchExplanation(prompt, normalized),
+    explanation: buildSearchExplanation(prompt, normalized, Boolean(plan.outputs.extracted.explicitSort)),
     assumptions: plan.outputs.extracted.assumptions,
-    appliedFilters: buildAppliedFilters(normalized),
+    appliedFilters: buildAppliedFilters(normalized, Boolean(plan.outputs.extracted.explicitSort)),
     toolCalls: plan.toolCalls,
     needsClarification: plan.outputs.clarification.needsClarification,
     clarificationQuestion: plan.outputs.clarification.clarificationQuestion,
   };
 }
 
-function buildSearchExplanation(prompt: string, normalized: SearchState): string {
+function buildSearchExplanation(prompt: string, normalized: SearchState, includeDefaultSort = false): string {
   const applied: string[] = [];
   if (normalized.query) applied.push(`query=${normalized.query}`);
   if (normalized.cwe) applied.push(`cwe=${normalized.cwe}`);
   if (normalized.since) applied.push(`since=${normalized.since}`);
   if (normalized.minSeverity !== SEARCH_DEFAULT_MIN_SEVERITY) applied.push(`minSeverity=${normalized.minSeverity}`);
-  if (normalized.sort !== SEARCH_DEFAULT_SORT) applied.push(`sort=${normalized.sort}`);
+  if (includeDefaultSort || normalized.sort !== SEARCH_DEFAULT_SORT) applied.push(`sort=${normalized.sort}`);
 
   if (applied.length === 0) {
     return `Reviewed \"${prompt.trim()}\" and kept the default search settings because no stronger filter signal was detected.`;
@@ -641,15 +706,15 @@ function buildSearchExplanation(prompt: string, normalized: SearchState): string
   return `Reviewed \"${prompt.trim()}\" and applied ${applied.join(", ")}.`;
 }
 
-function buildAppliedFilters(state: SearchState): AISearchAppliedFilter[] {
+function buildAppliedFilters(state: SearchState, includeDefaultSort = false): AISearchAppliedFilter[] {
   const filters: Array<[AISearchFilterField, string, string]> = [
     ["query", state.query, "Keyword or identifier extracted from the request."],
     ["vendor", state.vendor, "Vendor filter inferred from the request."],
     ["product", state.product, "Product filter inferred from the request."],
     ["cwe", state.cwe, "CWE identifier extracted from the request."],
-    ["since", state.since, "Relative time window resolved into an ISO date."],
+    ["since", state.since, "Requested date or time window resolved into an ISO date."],
     ["minSeverity", state.minSeverity !== SEARCH_DEFAULT_MIN_SEVERITY ? state.minSeverity : "", "Severity term detected in the request."],
-    ["sort", state.sort !== SEARCH_DEFAULT_SORT ? state.sort : "", "Sort order adjusted to match the risk signal in the request."],
+    ["sort", includeDefaultSort || state.sort !== SEARCH_DEFAULT_SORT ? state.sort : "", "Sort order inferred from the request."],
   ];
 
   return filters.flatMap(([field, value, reason]) =>
@@ -686,12 +751,15 @@ function extractLabeledSearchTarget(prompt: string, label: "vendor" | "product")
 
 function buildSearchQuery(prompt: string, extracted: { vendor: string; product: string; cwe: string }): string {
   const stripped = prompt
+    .replace(SEARCH_SINCE_PATTERN, " ")
+    .replace(SEARCH_SORT_PATTERN, " ")
+    .replace(/\b(?:critical|high|medium|low)[-\s]+severity\b/gi, " ")
     .replace(/\b(?:show me|show|list|display|get|find|search for|look for|give me|help me|tell me|what are|what is|what should|we should|we need|i need|need|want|we|vulnerabilities|vulns?|cves?|exploits?|that are|affecting|related to|security issues?|issues?|all|for|about|with|in|from this week|from this month|this week|this month|today|yesterday|recent|latest|newly published|published|critical|high|medium|low|known exploited|kev|proof of concept|poc|patch first|fix first|remediate|remediation|last \d+ days?|past \d+ days?|last \d+ weeks?|past \d+ weeks?|last \d+ months?|past \d+ months?|since \d{4}-\d{2}-\d{2}|in \d{4}|from \d{4})\b/gi, " ")
     .replace(/vendor\s+[A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+){0,2}/gi, " ")
     .replace(/product\s+[A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+){0,2}/gi, " ")
     .replace(/cross-site scripting|xss|sql injection|sqli|command injection|shell injection|os command injection|path traversal|directory traversal|authentication bypass|auth bypass|server-side request forgery|ssrf|insecure deserialization|deserialization/gi, " ");
 
-  const candidate = stripped.replace(/\s+/g, " ").trim();
+  const candidate = stripped.replace(/\s+/g, " ").replace(/^[\s,]+|[\s,.]+$/g, "");
   if (candidate) {
     return candidate;
   }
@@ -757,7 +825,8 @@ function safeSerialize(value: unknown): string {
   }
 }
 
-function truncateValue(value: string, maxLength: number): string {
+function truncateValue(value: unknown, maxLength: number): string {
+  if (typeof value !== "string") return "";
   return value.length <= maxLength ? value : `${value.slice(0, maxLength).trimEnd()}...`;
 }
 
@@ -859,13 +928,28 @@ function normalizeProvider(value: string | undefined): AIProvider | undefined {
   return undefined;
 }
 
-function sanitizeSearchInterpretation(value: unknown, fallback = interpretSearchPromptHeuristically("")): AISearchInterpretation {
+function sanitizeSearchInterpretation(
+  value: unknown,
+  prompt: string,
+  fallback: AISearchInterpretation,
+  { extracted, time }: SearchToolOutputs,
+): AISearchInterpretation {
   if (!value || typeof value !== "object") {
     return fallback;
   }
 
-  const record = value as Record<string, unknown>;
-  const normalized = normalizeSearchState(record as Partial<SearchState>);
+  const record: Record<string, unknown> = { ...value };
+  const proposed = parseSearchState(record);
+  const normalized = {
+    ...proposed,
+    query: (extracted.explicitQuery || time.since || extracted.explicitSort) && fallback.query ? fallback.query : proposed.query,
+    since: time.since || proposed.since,
+    minSeverity: extracted.minSeverity === "ANY" ? proposed.minSeverity : fallback.minSeverity,
+    sort: extracted.explicitSort ?? proposed.sort,
+  };
+  const corrected = normalized.query !== proposed.query || normalized.since !== proposed.since ||
+    normalized.minSeverity !== proposed.minSeverity || normalized.sort !== proposed.sort;
+  const includeDefaultSort = Boolean(extracted.explicitSort);
   return {
     query: normalized.query,
     vendor: normalized.vendor,
@@ -874,32 +958,15 @@ function sanitizeSearchInterpretation(value: unknown, fallback = interpretSearch
     since: normalized.since,
     minSeverity: normalized.minSeverity,
     sort: normalized.sort,
-    explanation: typeof record.explanation === "string" ? record.explanation : fallback.explanation,
-    assumptions: Array.isArray(record.assumptions)
+    explanation: !corrected && typeof record.explanation === "string" ? record.explanation : buildSearchExplanation(prompt, normalized, includeDefaultSort),
+    assumptions: !corrected && Array.isArray(record.assumptions)
       ? record.assumptions.filter((item): item is string => typeof item === "string").slice(0, 8)
       : fallback.assumptions,
-    appliedFilters: Array.isArray(record.appliedFilters)
-      ? record.appliedFilters
-          .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
-          .flatMap((item) => {
-            const field = item.field;
-            const value = item.value;
-            const reason = item.reason;
-            return isSearchFilterField(field) && typeof value === "string" && typeof reason === "string"
-              ? [
-                  {
-                    field,
-                    value,
-                    reason,
-                  },
-                ]
-              : [];
-          })
-      : fallback.appliedFilters,
+    appliedFilters: buildAppliedFilters(normalized, includeDefaultSort),
     toolCalls: fallback.toolCalls,
-    needsClarification: typeof record.needsClarification === "boolean" ? record.needsClarification : fallback.needsClarification,
+    needsClarification: !corrected && typeof record.needsClarification === "boolean" ? record.needsClarification : fallback.needsClarification,
     clarificationQuestion:
-      typeof record.clarificationQuestion === "string" ? record.clarificationQuestion : fallback.clarificationQuestion,
+      !corrected && typeof record.clarificationQuestion === "string" ? record.clarificationQuestion : fallback.clarificationQuestion,
   };
 }
 
@@ -932,10 +999,6 @@ function sanitizeRemediationPlan(value: unknown): AIRemediationPlan {
     ownerRationale: typeof record.ownerRationale === "string" ? record.ownerRationale : fallback.ownerRationale,
     requiresHumanApproval: record.requiresHumanApproval === false ? false : true,
   };
-}
-
-function isSearchFilterField(value: unknown): value is AISearchFilterField {
-  return value === "query" || value === "vendor" || value === "product" || value === "cwe" || value === "since" || value === "minSeverity" || value === "sort";
 }
 
 function truncateSentence(input: string, max = 220): string {
