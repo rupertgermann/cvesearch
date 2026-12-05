@@ -16,7 +16,7 @@ export type {
   ServerAIConfigurationSummary,
 } from "./ai-service";
 
-const DEFAULT_OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-5-mini";
+const DEFAULT_OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-6.1-terra";
 const DEFAULT_ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001";
 
 export async function callModel(prompt: string, settings: AISettings): Promise<string> {

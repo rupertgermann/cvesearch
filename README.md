@@ -156,7 +156,7 @@ Edit `.env.local` and set `GITHUB_TOKEN` to a GitHub PAT with the required scope
 npm run dev
 ```
 
-Open `http://localhost:3000`.
+Open `http://localhost:3567`. Both `npm run dev` and `npm start` default to port `3567`. Set the `PORT` environment variable before running either command to use a different port.
 
 ### Environment Variables
 
@@ -174,7 +174,7 @@ To use model-backed AI features instead of the built-in heuristic fallback, conf
 - `OPENAI_API_KEY` / `OPENAI_MODEL`
 - `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL`
 
-OpenAI requests are sent through the Responses API. The checked-in example configuration uses `gpt-5-mini` as the default OpenAI model.
+OpenAI requests are sent through the Responses API. When OpenAI is selected, the default model is `gpt-6.1-terra`. Set `OPENAI_MODEL` to use a different model.
 Anthropic requests are sent through the Messages API. The checked-in example configuration uses `claude-haiku-4-5-20251001` as the default Anthropic model.
 
 You can also override individual flows with feature-specific variables `AI_SEARCH_ASSISTANT_PROVIDER`/`_MODEL` and `AI_REMEDIATION_AGENT_PROVIDER`/`_MODEL`. The `/settings` page shows the active configuration, inventory assets, and workspace import/export.
