@@ -111,7 +111,7 @@ export interface KnownExploitedVulnerability {
 export interface AffectedProduct {
   vendor?: string;
   product?: string;
-  versions?: { version: string; status: string; lessThan?: string; versionType?: string }[];
+  versions?: { version: string; status: string; lessThan?: string; lessThanOrEqual?: string; versionType?: string }[];
   defaultStatus?: string;
   platforms?: string[];
   cpes?: string[];

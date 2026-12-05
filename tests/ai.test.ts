@@ -3,6 +3,8 @@ import test from "node:test";
 import {
   buildHeuristicRemediationPlan,
   callModel,
+  generateRemediationPlan,
+  generateSearchInterpretation,
   getServerAIConfigurationSummary,
   interpretSearchPromptHeuristically,
   prepareRemediationPromptInput,
@@ -52,6 +54,94 @@ test("interpretSearchPromptHeuristically understands explicit date windows and r
   assert.equal(result.since, "2026-01-15");
   assert.equal(result.sort, "risk_desc");
   assert.equal(result.needsClarification, false);
+});
+
+const curlSearch = "Find high-severity curl vulnerabilities published since January 1, 2023, newest first.";
+
+test("the curl search keeps severity, date, and sort out of the keyword query", () => {
+  const { query, since, minSeverity, sort } = interpretSearchPromptHeuristically(curlSearch);
+
+  assert.deepEqual({ query, since, minSeverity, sort }, {
+    query: "curl", since: "2023-01-01", minSeverity: "HIGH", sort: "published_desc",
+  });
+});
+
+test("search respects explicit keywords and keeps package names out of severity detection", () => {
+  assert.equal(interpretSearchPromptHeuristically("Find vulnerabilities in curl. Use the keyword curl as the search query.").query, "curl");
+  assert.equal(interpretSearchPromptHeuristically("Find TensorFlow vulnerabilities").minSeverity, "ANY");
+});
+
+test("model-backed search preserves the requested curl filters", async (t) => {
+  const previousProvider = process.env.AI_SEARCH_ASSISTANT_PROVIDER;
+  const previousKey = process.env.OPENAI_API_KEY;
+  process.env.AI_SEARCH_ASSISTANT_PROVIDER = "openai";
+  process.env.OPENAI_API_KEY = "test-openai-key";
+  t.after(() => {
+    if (previousProvider === undefined) delete process.env.AI_SEARCH_ASSISTANT_PROVIDER;
+    else process.env.AI_SEARCH_ASSISTANT_PROVIDER = previousProvider;
+    if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousKey;
+  });
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => jsonResponse({
+    output_text: JSON.stringify({
+      query: "curl newest first", since: "", minSeverity: "ANY", sort: "cvss_desc",
+      appliedFilters: [{ field: "query", value: "curl newest first", reason: "Model output" }],
+    }),
+  }));
+
+  const { query, since, minSeverity, sort, appliedFilters } = await generateSearchInterpretation(curlSearch);
+
+  assert.equal(fetchMock.mock.callCount(), 1);
+  assert.deepEqual({ query, since, minSeverity, sort }, {
+    query: "curl", since: "2023-01-01", minSeverity: "HIGH", sort: "published_desc",
+  });
+  assert.deepEqual(Object.fromEntries(appliedFilters.map(({ field, value }) => [field, value])), {
+    query: "curl", since: "2023-01-01", minSeverity: "HIGH", sort: "published_desc",
+  });
+});
+
+test("remediation sends a bounded CVE summary to the provider", async (t) => {
+  const previousProvider = process.env.AI_REMEDIATION_AGENT_PROVIDER;
+  const previousKey = process.env.OPENAI_API_KEY;
+  process.env.AI_REMEDIATION_AGENT_PROVIDER = "openai";
+  process.env.OPENAI_API_KEY = "test-openai-key";
+  t.after(() => {
+    if (previousProvider === undefined) delete process.env.AI_REMEDIATION_AGENT_PROVIDER;
+    else process.env.AI_REMEDIATION_AGENT_PROVIDER = previousProvider;
+    if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousKey;
+  });
+  let prompt = "";
+  t.mock.method(globalThis, "fetch", async (_url: RequestInfo | URL, init?: RequestInit) => {
+    prompt = JSON.parse(String(init?.body)).input;
+    return jsonResponse({ output_text: '{"summary":"Upgrade affected builds."}' });
+  });
+
+  const plan = await generateRemediationPlan({
+    detail: {
+      id: "CVE-2023-38545",
+      description: `libcurl update available. ${"Additional upstream detail. ".repeat(900)}`,
+      linkedVulnerabilities: Array.from({ length: 1_000 }, () => ({ id: "UPSTREAM-ONLY-LINK", relationship: "related" })),
+      references: ["https://curl.se/docs/CVE-2023-38545.html"],
+      containers: { cna: {
+        metrics: [{ cvssV3_1: { baseScore: 7.5 } }],
+        affected: [{ product: "libcurl", defaultStatus: "unaffected", versions: [{ version: "7.69.0", lessThan: "8.4.0", status: "affected" }] }],
+      } },
+    },
+    epss: { cve: "CVE-2023-38545", epss: 0.1, percentile: 0.5 },
+    triage: null,
+  });
+
+  assert.equal(plan.summary, "Upgrade affected builds.");
+  assert.ok(prompt.length < 12_000, `Remediation prompt was ${prompt.length} characters`);
+  assert.doesNotMatch(prompt, /UPSTREAM-ONLY-LINK/);
+  assert.match(prompt, /CVE-2023-38545/);
+  assert.match(prompt, /libcurl update available/);
+  assert.match(prompt, /"cvss":7\.5/);
+  assert.match(prompt, /"defaultStatus":"unaffected"/);
+  assert.match(prompt, /8\.4\.0/);
+  assert.match(prompt, /https:\/\/curl\.se\/docs\/CVE-2023-38545\.html/);
+  assert.match(prompt, /"percentile":0\.5/);
 });
 
 test("buildHeuristicRemediationPlan drafts controls, validation, and rollout notes", () => {
